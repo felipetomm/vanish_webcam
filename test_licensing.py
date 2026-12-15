@@ -74,7 +74,7 @@ class ClientTests(unittest.TestCase):
         backend = self.backend()
         backend._request = Mock(return_value={'transaction':'tx'})
         backend._document = Mock(return_value={'fields':{'active':{'booleanValue':False}}})
-        with self.assertRaisesRegex(licensing.LicenseError, 'non attiva'):
+        with self.assertRaisesRegex(licensing.LicenseError, 'não ativa'):
             backend.acquire()
         self.assertFalse(any(c.args[0] == ':commit' for c in backend._request.call_args_list))
 
@@ -93,7 +93,7 @@ class ClientTests(unittest.TestCase):
         backend._request = Mock(return_value={'transaction':'tx'})
         backend._document = Mock(side_effect=[{'fields':{'active':{'booleanValue':True}}},
             {'fields':{'uid':{'stringValue':'pc-b'},'deviceId':{'stringValue':'b'*64}}}])
-        with self.assertRaisesRegex(licensing.LicenseError, 'altro PC'):
+        with self.assertRaisesRegex(licensing.LicenseError, 'outro PC'):
             backend.acquire()
         self.assertFalse(any(c.args[0] == ':commit' for c in backend._request.call_args_list))
 
@@ -112,8 +112,8 @@ class ClientTests(unittest.TestCase):
         with patch.object(licensing.time, 'monotonic', return_value=21):
             with self.assertRaises(licensing.LicenseError):
                 session.ensure_valid()
-        session.error = 'Licenza disattivata'
-        with self.assertRaisesRegex(licensing.LicenseError, 'disattivata'):
+        session.error = 'Licença desativada'
+        with self.assertRaisesRegex(licensing.LicenseError, 'desativada'):
             session.ensure_valid()
 
     def test_permanent_heartbeat_failure_stops_the_session(self):
@@ -180,7 +180,7 @@ class EntryPointTests(unittest.TestCase):
         run.assert_not_called()
         with patch.object(app.sys, 'argv', ['vanish_cam.py']), \
              patch.object(app.sys, 'frozen', True, create=True), \
-             patch.object(app, 'activate_license', side_effect=licensing.LicenseError('Revocata')), \
+             patch.object(app, 'activate_license', side_effect=licensing.LicenseError('Revogada')), \
              patch.object(app, 'show_license_error'), patch.object(app,'run') as run:
             self.assertEqual(app.main(), 1)
         run.assert_not_called()
@@ -198,7 +198,7 @@ class EntryPointTests(unittest.TestCase):
         capture, segmenter, recognizer, virtual = Mock(), Mock(), Mock(), Mock()
         capture.read.return_value = (True, np.zeros((24, 40, 3), np.uint8))
         guard = Mock()
-        guard.ensure_valid.side_effect = [None, licensing.LicenseError('Revocata')]
+        guard.ensure_valid.side_effect = [None, licensing.LicenseError('Revogada')]
         args = SimpleNamespace(camera=0,width=40,height=24,fps=30,fullscreen=False,
                                no_mirror=True,gesture_debug=False)
         with ExitStack() as stack:
@@ -208,7 +208,7 @@ class EntryPointTests(unittest.TestCase):
             stack.enter_context(patch.object(app,'open_virtual_camera',return_value=virtual))
             for method in ('namedWindow','resizeWindow','destroyAllWindows'):
                 stack.enter_context(patch.object(app.cv2,method))
-            with self.assertRaisesRegex(licensing.LicenseError,'Revocata'):
+            with self.assertRaisesRegex(licensing.LicenseError,'Revogada'):
                 with ExitStack() as resources:
                     app.run_camera(args,resources,'normal',guard)
         virtual.send.assert_not_called()
