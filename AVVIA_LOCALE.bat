@@ -22,7 +22,7 @@ if errorlevel 1 (
 )
 
 echo [Vanish Lab] Iniciando a webcam...
-"%VENV_PY%" "vanish_cam.py" %*
+"%VENV_PY%" -c "import os, sys; os.environ['VANISH_CAM_FILTERED_CHILD'] = '1'; sys.argv = ['vanish_cam.py', *sys.argv[1:]]; import vanish_cam; raise SystemExit(vanish_cam.main())" %*
 if errorlevel 1 goto :error
 exit /b 0
 
