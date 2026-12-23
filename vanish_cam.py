@@ -13,10 +13,14 @@ from dataclasses import dataclass, replace
 from contextlib import ExitStack
 from pathlib import Path
 
-if __name__ == "__main__" and not getattr(sys, "frozen", False):
+if __name__ == "__main__" and not getattr(sys, "frozen", False) and platform.system() != "Windows":
     from mediapipe_log_filter import needs_filter, run_local_filtered
     if needs_filter(sys.argv[1:]):
         raise SystemExit(run_local_filtered(Path(__file__).resolve(), sys.argv[1:]))
+
+if platform.system() == "Windows":
+    # Media Foundation hardware transforms can stall webcam startup for 10-40s on some drivers.
+    os.environ.setdefault("OPENCV_VIDEOIO_MSMF_ENABLE_HW_TRANSFORMS", "0")
 
 import cv2
 import mediapipe as mp
@@ -155,6 +159,10 @@ def parse_args() -> argparse.Namespace:
         help="Pula o menu inicial e inicia diretamente o modo escolhido",
     )
     parser.add_argument(
+        "--camera-backend", choices=("auto", "msmf", "dshow"), default="auto",
+        help="Backend da webcam no Windows (padrão: auto, tenta Media Foundation primeiro)",
+    )
+    parser.add_argument(
         "--gesture-debug", action="store_true",
         help="Imprime no terminal o status do reconhecimento (sem textos no vídeo)",
     )
@@ -234,7 +242,12 @@ def choose_mode(available: tuple[str, ...] | None = None, check_license=None) ->
         cv2.destroyWindow(title)
 
 
-def choose_camera(initial_index: int = 0, mirror: bool = True, check_license=None) -> int | None:
+def choose_camera(
+    initial_index: int = 0,
+    mirror: bool = True,
+    check_license=None,
+    camera_backend: str | None = None,
+) -> int | None:
     """Preview camera indices 0-9 before opening the clean video output."""
     title = "Escolher webcam"
     selected = [max(0, min(9, initial_index))]
@@ -264,7 +277,10 @@ def choose_camera(initial_index: int = 0, mirror: bool = True, check_license=Non
                 if capture is not None:
                     capture.release()
                 try:
-                    capture = open_camera(selected[0], 640, 360)
+                    if camera_backend and camera_backend != "auto":
+                        capture = open_camera(selected[0], 640, 360, backend=camera_backend)
+                    else:
+                        capture = open_camera(selected[0], 640, 360)
                 except RuntimeError:
                     capture = None
                 opened_index = selected[0]
@@ -404,11 +420,26 @@ def download_models(mode: str = "normal") -> None:
             ) from error
 
 
-def open_camera(index: int, width: int, height: int) -> cv2.VideoCapture:
+def _windows_camera_backends(backend: str | None) -> tuple[int, ...]:
+    if backend == "dshow":
+        return (cv2.CAP_DSHOW,)
+    if backend == "msmf":
+        return (cv2.CAP_MSMF,)
+    return (cv2.CAP_MSMF, cv2.CAP_DSHOW)
+
+
+def open_camera(
+    index: int, width: int, height: int, backend: str | None = None
+) -> cv2.VideoCapture:
     if platform.system() == "Windows":
-        capture = cv2.VideoCapture(index, cv2.CAP_DSHOW)
-        if not capture.isOpened():
-            capture.release()
+        capture = None
+        for api_preference in _windows_camera_backends(backend):
+            candidate = cv2.VideoCapture(index, api_preference)
+            if candidate.isOpened():
+                capture = candidate
+                break
+            candidate.release()
+        if capture is None:
             capture = cv2.VideoCapture(index)
     else:
         capture = cv2.VideoCapture(index)
@@ -904,9 +935,14 @@ def run(license_session=None) -> int:
         return 0
     if license_session is not None:
         license_session.backend.mode = mode if mode in LICENSE_REPORTED_MODES else "full"
+    camera_backend = getattr(args, "camera_backend", None)
     if args.camera is None:
-        args.camera = (choose_camera(mirror=not args.no_mirror, check_license=check)
-                       if check else choose_camera(mirror=not args.no_mirror))
+        choose_kwargs = {"mirror": not args.no_mirror}
+        if check:
+            choose_kwargs["check_license"] = check
+        if camera_backend and camera_backend != "auto":
+            choose_kwargs["camera_backend"] = camera_backend
+        args.camera = choose_camera(**choose_kwargs)
         if args.camera is None:
             return 0
     if mode == "goku":
@@ -922,9 +958,6 @@ def run(license_session=None) -> int:
 
 def run_camera(args: argparse.Namespace, resources: ExitStack, mode: str, license_session=None) -> int:
     download_models(mode)
-    capture = open_camera(args.camera, args.width, args.height)
-    resources.callback(capture.release)
-    capture.set(cv2.CAP_PROP_FPS, args.fps)
     segmenter, recognizer = create_tasks(mode)
     resources.callback(segmenter.close)
     resources.callback(recognizer.close)
@@ -933,15 +966,23 @@ def run_camera(args: argparse.Namespace, resources: ExitStack, mode: str, licens
     vanish_sound = VanishSound(sound_path) if sound_path is not None else None
     if vanish_sound is not None:
         resources.callback(vanish_sound.close)
+    camera_backend = getattr(args, "camera_backend", None)
+    if camera_backend and camera_backend != "auto":
+        capture = open_camera(args.camera, args.width, args.height, backend=camera_backend)
+    else:
+        capture = open_camera(args.camera, args.width, args.height)
+    resources.callback(capture.release)
+    backend_name = capture.getBackendName() if hasattr(capture, "getBackendName") else ""
+    if backend_name != "MSMF":
+        capture.set(cv2.CAP_PROP_FPS, args.fps)
     resources.callback(cv2.destroyAllWindows)
-    cv2.namedWindow(WINDOW_NAME, cv2.WINDOW_NORMAL)
-    cv2.resizeWindow(WINDOW_NAME, args.width, args.height)
 
     state = AppState(
         calibration_started=time.perf_counter(), fullscreen=args.fullscreen
     )
-    if state.fullscreen:
-        set_fullscreen(True)
+    window_initialized = False
+    read_failures = 0
+    had_read_retry = False
 
     background: np.ndarray | None = None
     background_samples: list[np.ndarray] = []
@@ -981,8 +1022,21 @@ def run_camera(args: argparse.Namespace, resources: ExitStack, mode: str, licens
             if license_session is not None:
                 license_session.ensure_valid()
             ok, camera_frame = capture.read()
-            if not ok:
-                raise RuntimeError("A webcam parou de retornar imagens.")
+            if not ok or camera_frame is None:
+                read_failures += 1
+                had_read_retry = True
+                if read_failures >= 15:
+                    raise RuntimeError("A webcam parou de retornar imagens.")
+                cv2.waitKey(20)
+                continue
+            read_failures = 0
+
+            if not window_initialized:
+                cv2.namedWindow(WINDOW_NAME, cv2.WINDOW_NORMAL)
+                cv2.resizeWindow(WINDOW_NAME, args.width, args.height)
+                if state.fullscreen:
+                    set_fullscreen(True)
+                window_initialized = True
 
             if not args.no_mirror:
                 camera_frame = cv2.flip(camera_frame, 1)
@@ -996,6 +1050,9 @@ def run_camera(args: argparse.Namespace, resources: ExitStack, mode: str, licens
             if mode == "normal" and (dissolve_field is None or dissolve_field.shape != (height, width)):
                 dissolve_field, sparkle_noise = make_dissolve_fields(height, width)
             now = time.perf_counter()
+            if had_read_retry:
+                state.calibration_started = now
+                had_read_retry = False
 
             elapsed_ms = int((now - started) * 1000)
             mp_image = None
